@@ -65,6 +65,11 @@ var (
 	ErrFrameOutOfRect = errors.New("animation: frame exceeds canvas bounds")
 	ErrNilImage       = errors.New("animation: frame image is nil")
 	ErrNoDecoder      = errors.New("animation: no frame decoder available")
+
+	// ErrTimeOutOfRange is returned by AnimDecoder.FrameAt when the requested
+	// playback time is negative or is not covered by any frame, i.e. it is
+	// greater than or equal to the animation's total duration.
+	ErrTimeOutOfRange = errors.New("animation: seek time out of range")
 )
 
 // maxDuration is the maximum frame duration in milliseconds (24-bit max,
@@ -286,6 +291,24 @@ type AnimDecoder struct {
 	prevFrameWasKeyframe bool
 	prevDispose          DisposeMethod
 	prevBounds           image.Rectangle
+
+	// Scratch buffers for FrameAt, allocated lazily on first use so that
+	// decoders that only iterate sequentially pay no extra memory.
+	// seekPos is the last frame rendered into seekCurr, or -1 when the
+	// buffers hold no valid canvas; seekState is its post-frame state.
+	seekCurr     *image.NRGBA
+	seekDisposed *image.NRGBA
+	seekPos      int
+	seekState    canvasState
+}
+
+// canvasState tracks the keyframe-detection state carried from one frame to
+// the next: whether the previously rendered frame was a keyframe, its dispose
+// method, and its bounds on the canvas.
+type canvasState struct {
+	prevFrameWasKeyframe bool
+	prevDispose          DisposeMethod
+	prevBounds           image.Rectangle
 }
 
 // maxCanvasArea is the maximum allowed canvas pixel area for animation decoding.
@@ -321,15 +344,28 @@ func (d *AnimDecoder) HasNext() bool {
 // This matches the C libwebp IsKeyFrame() logic, using the bitstream's
 // has_alpha flag instead of scanning pixel data.
 func (d *AnimDecoder) isKeyFrame(idx int) bool {
-	f := &d.anim.Frames[idx]
+	return d.anim.keyFrameAt(idx, canvasState{
+		prevFrameWasKeyframe: d.prevFrameWasKeyframe,
+		prevDispose:          d.prevDispose,
+		prevBounds:           d.prevBounds,
+	})
+}
+
+// keyFrameAt reports whether the frame at idx can be independently rendered,
+// i.e. whether it starts from a blank canvas rather than the disposed result
+// of the previous frame. state carries the previous frame's rendering
+// parameters. Both the sequential (NextFrame) and the time-based (FrameAt) paths
+// use this so that keyframe decisions stay identical.
+func (a *Animation) keyFrameAt(idx int, state canvasState) bool {
+	f := &a.Frames[idx]
 
 	// First frame is always a keyframe.
 	if idx == 0 {
 		return true
 	}
 
-	canvasW := d.anim.CanvasWidth
-	canvasH := d.anim.CanvasHeight
+	canvasW := a.CanvasWidth
+	canvasH := a.CanvasHeight
 
 	// A full-canvas frame that has no alpha (per bitstream flag) or uses
 	// no-blend is a keyframe. This uses the bitstream-level alpha flag
@@ -349,15 +385,87 @@ func (d *AnimDecoder) isKeyFrame(idx int) bool {
 	// - previous frame covered the full canvas, or
 	// - previous frame was itself a keyframe
 	// then this frame is a keyframe (canvas is fully transparent).
-	if d.prevDispose == DisposeBackground {
-		prevFull := d.prevBounds.Min.X == 0 && d.prevBounds.Min.Y == 0 &&
-			d.prevBounds.Dx() == canvasW && d.prevBounds.Dy() == canvasH
-		if prevFull || d.prevFrameWasKeyframe {
+	if state.prevDispose == DisposeBackground {
+		prevFull := state.prevBounds.Min.X == 0 && state.prevBounds.Min.Y == 0 &&
+			state.prevBounds.Dx() == canvasW && state.prevBounds.Dy() == canvasH
+		if prevFull || state.prevFrameWasKeyframe {
 			return true
 		}
 	}
 
 	return false
+}
+
+// FrameInterval describes the half-open playback interval [Start, End)
+// during which one animation frame is displayed, together with its index.
+type FrameInterval struct {
+	// Index is the frame's index in Animation.Frames.
+	Index int
+	// Start is the playback time at which the frame becomes visible.
+	Start time.Duration
+	// End is the playback time at which the frame stops being visible.
+	// The next frame (if any) starts exactly at End.
+	End time.Duration
+}
+
+// Duration returns End - Start.
+func (iv FrameInterval) Duration() time.Duration { return iv.End - iv.Start }
+
+// Contains reports whether playback time t falls in [Start, End).
+func (iv FrameInterval) Contains(t time.Duration) bool {
+	return t >= iv.Start && t < iv.End
+}
+
+// canvasState returns the keyframe-detection state after the last rendered
+// sequential frame.
+func (d *AnimDecoder) canvasState() canvasState {
+	return canvasState{
+		prevFrameWasKeyframe: d.prevFrameWasKeyframe,
+		prevDispose:          d.prevDispose,
+		prevBounds:           d.prevBounds,
+	}
+}
+
+// setCanvasState stores the keyframe-detection state for the next frame.
+func (d *AnimDecoder) setCanvasState(s canvasState) {
+	d.prevFrameWasKeyframe = s.prevFrameWasKeyframe
+	d.prevDispose = s.prevDispose
+	d.prevBounds = s.prevBounds
+}
+
+// applyFrame renders frame idx onto canvas using state from the preceding
+// frame: a keyframe starts from a blank canvas, otherwise the canvas is
+// seeded from the previous frame's disposed result. After compositing, the
+// canvas is copied into disposed and this frame's dispose method is applied.
+// It returns the state to carry into the next frame.
+//
+// NextFrame and FrameAt both use this function, so their blending, disposal
+// and keyframe decisions cannot diverge.
+func (a *Animation) applyFrame(canvas, disposed *image.NRGBA, idx int, state canvasState) canvasState {
+	f := &a.Frames[idx]
+	keyFrame := a.keyFrameAt(idx, state)
+
+	if keyFrame {
+		// Keyframe: start from a blank transparent canvas.
+		clearCanvas(canvas)
+	} else {
+		// Non-keyframe: start from the previous disposed canvas.
+		copy(canvas.Pix, disposed.Pix)
+	}
+
+	compositeFrameOnto(canvas, f)
+
+	// Prepare disposed for the next iteration:
+	// 1. Copy canvas to disposed.
+	// 2. Apply this frame's dispose method to disposed.
+	copy(disposed.Pix, canvas.Pix)
+	applyDispose(disposed, f)
+
+	return canvasState{
+		prevFrameWasKeyframe: keyFrame,
+		prevDispose:          f.Dispose,
+		prevBounds:           f.Bounds(),
+	}
 }
 
 // NextFrame applies the next frame to the canvas and returns a snapshot.
@@ -371,40 +479,127 @@ func (d *AnimDecoder) NextFrame() (*image.NRGBA, time.Duration, error) {
 		return nil, 0, ErrNilImage
 	}
 
-	keyFrame := d.isKeyFrame(d.pos)
-
-	// Initialize currFrame.
-	if keyFrame {
-		// Keyframe: start from a blank transparent canvas.
-		clearCanvas(d.currFrame)
-	} else {
-		// Non-keyframe: start from the previous disposed canvas.
-		copy(d.currFrame.Pix, d.prevFrameDisposed.Pix)
-	}
-
-	// Composite the frame onto currFrame.
-	d.compositeFrame(f)
+	state := d.anim.applyFrame(d.currFrame, d.prevFrameDisposed, d.pos, d.canvasState())
 
 	// Snapshot the current canvas for the caller.
 	snap := image.NewNRGBA(d.currFrame.Bounds())
 	copy(snap.Pix, d.currFrame.Pix)
 
-	// Prepare prevFrameDisposed for the next iteration:
-	// 1. Copy currFrame to prevFrameDisposed
-	// 2. Apply this frame's dispose method to prevFrameDisposed
-	copy(d.prevFrameDisposed.Pix, d.currFrame.Pix)
-	applyDispose(d.prevFrameDisposed, f)
-
-	// Update keyframe detection state for next frame.
-	d.prevFrameWasKeyframe = keyFrame
-	d.prevDispose = f.Dispose
-	d.prevBounds = f.Bounds()
-
+	d.setCanvasState(state)
 	d.pos++
 	return snap, f.Duration, nil
 }
 
+// FrameAt returns the composited canvas displayed at playback time t, plus
+// the frame interval that covers t.
+//
+// Time is measured from the start of one playback (0) and is independent of
+// the sequential iteration position: FrameAt may jump forwards or backwards
+// and may be called repeatedly for the same or different times. It does not
+// move the NextFrame position and does not disturb Reset; conversely, calls
+// to NextFrame/Reset do not change what FrameAt returns for a given t.
+//
+// Intervals are half-open: frame starts belong to the new frame, so a frame
+// starting at 100ms covers 100ms and is the result for t == 100ms. A time
+// equal to or greater than Animation.TotalDuration(), or a negative time,
+// is not covered by any frame; in that case FrameAt returns
+// ErrTimeOutOfRange.
+//
+// The returned image is a copy; the caller may retain or modify it. The
+// result is pixel-identical to the canvas produced by calling NextFrame
+// sequentially through the same frame, including partial frames, alpha
+// blending, disposal and keyframe handling.
+func (d *AnimDecoder) FrameAt(t time.Duration) (*image.NRGBA, FrameInterval, error) {
+	iv, ok := d.anim.frameIntervalAt(t)
+	if !ok {
+		return nil, FrameInterval{}, ErrTimeOutOfRange
+	}
+	if err := d.renderTo(iv.Index); err != nil {
+		return nil, FrameInterval{}, err
+	}
+
+	snap := image.NewNRGBA(d.seekCurr.Bounds())
+	copy(snap.Pix, d.seekCurr.Pix)
+	return snap, iv, nil
+}
+
+// frameIntervalAt returns the interval covering playback time t. It reports
+// false if t is negative or past the end of the animation. Zero-duration
+// frames cover no time and are never returned.
+func (a *Animation) frameIntervalAt(t time.Duration) (FrameInterval, bool) {
+	if t < 0 {
+		return FrameInterval{}, false
+	}
+	var start time.Duration
+	for i := range a.Frames {
+		end := saturatingAdd(start, a.Frames[i].Duration)
+		if t < end {
+			return FrameInterval{Index: i, Start: start, End: end}, true
+		}
+		start = end
+	}
+	return FrameInterval{}, false
+}
+
+// saturatingAdd adds two non-negative durations, clamping at math.MaxInt64
+// instead of overflowing. Frame durations come from untrusted input, so a
+// long animation must not wrap its timeline into the negative range.
+func saturatingAdd(a, b time.Duration) time.Duration {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+// ensureSeekBuffers lazily allocates the scratch canvases used by FrameAt.
+// Sequential-only decoders never pay this extra allocation.
+func (d *AnimDecoder) ensureSeekBuffers() {
+	if d.seekCurr != nil {
+		return
+	}
+	bounds := image.Rect(0, 0, d.anim.CanvasWidth, d.anim.CanvasHeight)
+	d.seekCurr = image.NewNRGBA(bounds)
+	d.seekDisposed = image.NewNRGBA(bounds)
+	d.seekPos = -1
+}
+
+// renderTo composites frames 0..target (inclusive) into the scratch buffers,
+// resuming from the last FrameAt position when the target moved forwards.
+func (d *AnimDecoder) renderTo(target int) error {
+	// Validate before touching any state so a failure cannot leave the seek
+	// cache half-applied; renderTo then cannot fail midway.
+	for i := 0; i <= target; i++ {
+		if d.anim.Frames[i].Image == nil {
+			d.seekPos = -1
+			return ErrNilImage
+		}
+	}
+
+	d.ensureSeekBuffers()
+
+	state := canvasState{}
+	startIdx := 0
+	if d.seekPos >= 0 && d.seekPos <= target {
+		// Resume: seekDisposed holds the post-dispose canvas of seekPos and
+		// seekState carries its rendering parameters.
+		state = d.seekState
+		startIdx = d.seekPos + 1
+	} else {
+		clearCanvas(d.seekCurr)
+		clearCanvas(d.seekDisposed)
+	}
+
+	for i := startIdx; i <= target; i++ {
+		state = d.anim.applyFrame(d.seekCurr, d.seekDisposed, i, state)
+	}
+
+	d.seekPos = target
+	d.seekState = state
+	return nil
+}
+
 // Reset rewinds the decoder to the first frame and clears the canvas.
+// Any cached FrameAt position is discarded as well.
 func (d *AnimDecoder) Reset() {
 	d.pos = 0
 	clearCanvas(d.currFrame)
@@ -412,6 +607,7 @@ func (d *AnimDecoder) Reset() {
 	d.prevFrameWasKeyframe = false
 	d.prevDispose = DisposeNone
 	d.prevBounds = image.Rectangle{}
+	d.seekPos = -1
 }
 
 // Canvas returns the current canvas state (not a copy).
@@ -419,15 +615,15 @@ func (d *AnimDecoder) Canvas() *image.NRGBA {
 	return d.currFrame
 }
 
-// compositeFrame blends the frame onto the current canvas.
+// compositeFrameOnto blends the frame onto canvas.
 // Frame bounds are clamped to the canvas dimensions to prevent out-of-bounds access.
-func (d *AnimDecoder) compositeFrame(f *Frame) {
+func compositeFrameOnto(canvas *image.NRGBA, f *Frame) {
 	src := toNRGBA(f.Image)
 	rect := f.Bounds()
 	srcBounds := src.Bounds()
 
 	// Clamp frame bounds to canvas dimensions to prevent out-of-bounds writes.
-	canvasBounds := d.currFrame.Bounds()
+	canvasBounds := canvas.Bounds()
 	rect = rect.Intersect(canvasBounds)
 	if rect.Empty() {
 		return
@@ -446,10 +642,10 @@ func (d *AnimDecoder) compositeFrame(f *Frame) {
 			srcPx := src.NRGBAAt(sx, sy)
 
 			if f.Blend == BlendNone {
-				d.currFrame.SetNRGBA(x, y, srcPx)
+				canvas.SetNRGBA(x, y, srcPx)
 			} else {
-				dstPx := d.currFrame.NRGBAAt(x, y)
-				d.currFrame.SetNRGBA(x, y, alphaBlendNRGBA(srcPx, dstPx))
+				dstPx := canvas.NRGBAAt(x, y)
+				canvas.SetNRGBA(x, y, alphaBlendNRGBA(srcPx, dstPx))
 			}
 		}
 	}

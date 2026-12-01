@@ -2452,3 +2452,423 @@ func buildSimpleRIFF(vp8Data []byte) []byte {
 	copy(buf[20:], vp8Data)
 	return buf
 }
+
+// --- AnimDecoder.FrameAt: time-based seeking ---
+
+// seekTestAnim builds the 2x1 animation used by the FrameAt tests:
+//
+//	frame 0: full-width red,   0..100ms, DisposeNone
+//	frame 1: partial blue (x=0), 100..300ms, DisposeNone
+//	frame 2: partial green (x=1), 300..350ms, DisposeNone
+//
+// Frame 1 and 2 are non-keyframes, so they blend/composite onto the canvas
+// left by the preceding frame, exactly as sequential playback would.
+func seekTestAnim() *Animation {
+	red := color.NRGBA{R: 255, A: 255}
+	blue := color.NRGBA{B: 255, A: 255}
+	green := color.NRGBA{G: 255, A: 255}
+	return &Animation{
+		CanvasWidth:  2,
+		CanvasHeight: 1,
+		Frames: []Frame{
+			{Image: solidNRGBA(2, 1, red), Duration: 100 * time.Millisecond, Blend: BlendNone},
+			{Image: solidNRGBA(1, 1, blue), OffsetX: 0, OffsetY: 0, Duration: 200 * time.Millisecond, Blend: BlendNone},
+			{Image: solidNRGBA(1, 1, green), OffsetX: 1, OffsetY: 0, Duration: 50 * time.Millisecond, Blend: BlendNone},
+		},
+	}
+}
+
+func TestFrameAtRequiredScenario(t *testing.T) {
+	red := color.NRGBA{R: 255, A: 255}
+	blue := color.NRGBA{B: 255, A: 255}
+	green := color.NRGBA{G: 255, A: 255}
+
+	dec, err := NewAnimDecoder(seekTestAnim())
+	if err != nil {
+		t.Fatalf("NewAnimDecoder: %v", err)
+	}
+
+	tests := []struct {
+		ms    int
+		index int
+		start time.Duration
+		end   time.Duration
+		left  color.NRGBA
+		right color.NRGBA
+	}{
+		// t=0 is the start of frame 0.
+		{0, 0, 0, 100 * time.Millisecond, red, red},
+		// t=100 is a frame boundary: the new frame (blue) owns it.
+		{100, 1, 100 * time.Millisecond, 300 * time.Millisecond, blue, red},
+		// t=299 is the last covered instant of frame 1.
+		{299, 1, 100 * time.Millisecond, 300 * time.Millisecond, blue, red},
+		// t=300 is a frame boundary: partial green overwrites the right pixel.
+		{300, 2, 300 * time.Millisecond, 350 * time.Millisecond, blue, green},
+		// t=350 is the total duration: past the end, no covering frame.
+		{350, -1, 0, 0, color.NRGBA{}, color.NRGBA{}},
+	}
+
+	for _, tc := range tests {
+		img, iv, err := dec.FrameAt(time.Duration(tc.ms) * time.Millisecond)
+		if tc.index < 0 {
+			if err != ErrTimeOutOfRange {
+				t.Errorf("FrameAt(%dms): err = %v, want ErrTimeOutOfRange", tc.ms, err)
+			}
+			if img != nil {
+				t.Errorf("FrameAt(%dms): got image, want nil", tc.ms)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("FrameAt(%dms): unexpected error: %v", tc.ms, err)
+			continue
+		}
+		if iv.Index != tc.index || iv.Start != tc.start || iv.End != tc.end {
+			t.Errorf("FrameAt(%dms): interval = {%d, %v, %v}, want {%d, %v, %v}",
+				tc.ms, iv.Index, iv.Start, iv.End, tc.index, tc.start, tc.end)
+		}
+		if got := img.NRGBAAt(0, 0); got != tc.left {
+			t.Errorf("FrameAt(%dms): pixel(0,0) = %v, want %v", tc.ms, got, tc.left)
+		}
+		if got := img.NRGBAAt(1, 0); got != tc.right {
+			t.Errorf("FrameAt(%dms): pixel(1,0) = %v, want %v", tc.ms, got, tc.right)
+		}
+	}
+}
+
+func TestFrameAtMatchesSequential(t *testing.T) {
+	anim := seekTestAnim()
+	seq, err := NewAnimDecoder(anim)
+	if err != nil {
+		t.Fatalf("NewAnimDecoder: %v", err)
+	}
+	seek, err := NewAnimDecoder(anim)
+	if err != nil {
+		t.Fatalf("NewAnimDecoder: %v", err)
+	}
+
+	// Gather the sequential canvases for frames 0..2.
+	var want []*image.NRGBA
+	for seq.HasNext() {
+		img, _, err := seq.NextFrame()
+		if err != nil {
+			t.Fatalf("NextFrame: %v", err)
+		}
+		want = append(want, img)
+	}
+
+	starts := []time.Duration{0, 100 * time.Millisecond, 300 * time.Millisecond}
+	// Query forwards, backwards, and repeated to cover the cache-resume and
+	// cache-reset paths.
+	queries := []int{0, 1, 2, 1, 0, 2, 2, 0, 1}
+	for _, idx := range queries {
+		img, iv, err := seek.FrameAt(starts[idx])
+		if err != nil {
+			t.Fatalf("FrameAt(frame %d): %v", idx, err)
+		}
+		if iv.Index != idx {
+			t.Fatalf("FrameAt(%v): index = %d, want %d", starts[idx], iv.Index, idx)
+		}
+		if !bytes.Equal(img.Pix, want[idx].Pix) {
+			t.Errorf("FrameAt(frame %d) differs from sequential NextFrame", idx)
+		}
+	}
+}
+
+// TestFrameAtBlendAndDispose is the equivalence check for the harder cases:
+// alpha blending, dispose-to-background, and a keyframe that resets the
+// canvas. FrameAt must reproduce sequential pixels at every frame start.
+func TestFrameAtBlendAndDispose(t *testing.T) {
+	red := color.NRGBA{R: 255, A: 255}
+	blue := color.NRGBA{B: 255, A: 255}
+	halfGreen := color.NRGBA{G: 255, A: 128}
+	white := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+
+	anim := &Animation{
+		CanvasWidth:  4,
+		CanvasHeight: 4,
+		Frames: []Frame{
+			// Full red, dispose to background.
+			{Image: solidNRGBA(4, 4, red), Duration: 40 * time.Millisecond, Blend: BlendNone, Dispose: DisposeBackground},
+			// Partial blue blended over the disposed (transparent) canvas.
+			{Image: solidNRGBA(2, 2, blue), Duration: 60 * time.Millisecond, Blend: BlendAlpha, HasAlpha: true},
+			// Full-canvas opaque no-blend => keyframe, resets the canvas.
+			{Image: solidNRGBA(4, 4, white), Duration: 20 * time.Millisecond, Blend: BlendNone},
+			// Partial translucent green blended over white.
+			{Image: solidNRGBA(1, 1, halfGreen), OffsetX: 3, OffsetY: 3, Duration: 30 * time.Millisecond, Blend: BlendAlpha, HasAlpha: true},
+		},
+	}
+
+	seq, err := NewAnimDecoder(anim)
+	if err != nil {
+		t.Fatalf("NewAnimDecoder: %v", err)
+	}
+	var want []*image.NRGBA
+	for seq.HasNext() {
+		img, _, err := seq.NextFrame()
+		if err != nil {
+			t.Fatalf("NextFrame: %v", err)
+		}
+		want = append(want, img)
+	}
+
+	seek, err := NewAnimDecoder(anim)
+	if err != nil {
+		t.Fatalf("NewAnimDecoder: %v", err)
+	}
+	var starts []time.Duration
+	for _, iv := range []struct{ s, e time.Duration }{
+		{0, 40 * time.Millisecond},
+		{40 * time.Millisecond, 100 * time.Millisecond},
+		{100 * time.Millisecond, 120 * time.Millisecond},
+		{120 * time.Millisecond, 150 * time.Millisecond},
+	} {
+		starts = append(starts, iv.s)
+	}
+	for i := len(starts) - 1; i >= 0; i-- {
+		img, iv, err := seek.FrameAt(starts[i])
+		if err != nil {
+			t.Fatalf("FrameAt(frame %d): %v", i, err)
+		}
+		if iv.Index != i {
+			t.Fatalf("FrameAt(frame %d): index = %d", i, iv.Index)
+		}
+		if !bytes.Equal(img.Pix, want[i].Pix) {
+			t.Errorf("FrameAt(frame %d) differs from sequential NextFrame", i)
+		}
+		// Also probe one tick before the frame end, which must still match.
+		img, iv, err = seek.FrameAt(iv.End - time.Millisecond)
+		if err != nil {
+			t.Fatalf("FrameAt(end-1, frame %d): %v", i, err)
+		}
+		if iv.Index != i {
+			t.Fatalf("FrameAt(end-1, frame %d): index = %d", i, iv.Index)
+		}
+		if !bytes.Equal(img.Pix, want[i].Pix) {
+			t.Errorf("FrameAt(end-1, frame %d) differs from sequential NextFrame", i)
+		}
+	}
+}
+
+func TestFrameAtDoesNotDisturbNextFrame(t *testing.T) {
+	anim := seekTestAnim()
+	dec, err := NewAnimDecoder(anim)
+	if err != nil {
+		t.Fatalf("NewAnimDecoder: %v", err)
+	}
+
+	first, _, err := dec.NextFrame()
+	if err != nil {
+		t.Fatalf("NextFrame: %v", err)
+	}
+	// Seek around; this must not advance or otherwise mutate sequential state.
+	if _, _, err := dec.FrameAt(300 * time.Millisecond); err != nil {
+		t.Fatalf("FrameAt: %v", err)
+	}
+	if _, _, err := dec.FrameAt(0); err != nil {
+		t.Fatalf("FrameAt: %v", err)
+	}
+
+	second, _, err := dec.NextFrame()
+	if err != nil {
+		t.Fatalf("NextFrame after FrameAt: %v", err)
+	}
+	if !dec.HasNext() {
+		t.Fatal("FrameAt consumed sequential frames")
+	}
+	blue := color.NRGBA{B: 255, A: 255}
+	red := color.NRGBA{R: 255, A: 255}
+	if second.NRGBAAt(0, 0) != blue || second.NRGBAAt(1, 0) != red {
+		t.Errorf("second frame = %v,%v, want blue,red", second.NRGBAAt(0, 0), second.NRGBAAt(1, 0))
+	}
+	if first.NRGBAAt(0, 0) != red {
+		t.Errorf("first snapshot mutated: %v", first.NRGBAAt(0, 0))
+	}
+}
+
+func TestFrameAtNegativeAndEmpty(t *testing.T) {
+	dec, err := NewAnimDecoder(seekTestAnim())
+	if err != nil {
+		t.Fatalf("NewAnimDecoder: %v", err)
+	}
+	if _, _, err := dec.FrameAt(-time.Millisecond); err != ErrTimeOutOfRange {
+		t.Errorf("negative time: err = %v, want ErrTimeOutOfRange", err)
+	}
+
+	empty, err := NewAnimDecoder(&Animation{CanvasWidth: 2, CanvasHeight: 1})
+	if err != nil {
+		t.Fatalf("NewAnimDecoder: %v", err)
+	}
+	if _, _, err := empty.FrameAt(0); err != ErrTimeOutOfRange {
+		t.Errorf("empty animation: err = %v, want ErrTimeOutOfRange", err)
+	}
+}
+
+func TestFrameAtZeroDurationFrames(t *testing.T) {
+	red := color.NRGBA{R: 255, A: 255}
+	blue := color.NRGBA{B: 255, A: 255}
+	anim := &Animation{
+		CanvasWidth:  1,
+		CanvasHeight: 1,
+		Frames: []Frame{
+			// A zero-duration frame covers no time; the following frame owns
+			// the timeline.
+			{Image: solidNRGBA(1, 1, red), Duration: 0, Blend: BlendNone},
+			{Image: solidNRGBA(1, 1, blue), Duration: 10 * time.Millisecond, Blend: BlendNone},
+		},
+	}
+	dec, err := NewAnimDecoder(anim)
+	if err != nil {
+		t.Fatalf("NewAnimDecoder: %v", err)
+	}
+	img, iv, err := dec.FrameAt(0)
+	if err != nil {
+		t.Fatalf("FrameAt: %v", err)
+	}
+	if iv.Index != 1 || iv.Start != 0 || iv.End != 10*time.Millisecond {
+		t.Errorf("interval = %+v, want {1 0 10ms}", iv)
+	}
+	if got := img.NRGBAAt(0, 0); got != blue {
+		t.Errorf("pixel = %v, want %v", got, blue)
+	}
+}
+
+func TestFrameAtNilImage(t *testing.T) {
+	anim := &Animation{
+		CanvasWidth:  1,
+		CanvasHeight: 1,
+		Frames: []Frame{
+			{Image: solidNRGBA(1, 1, color.NRGBA{R: 255, A: 255}), Duration: 10 * time.Millisecond, Blend: BlendNone},
+			{Duration: 10 * time.Millisecond},
+		},
+	}
+	dec, err := NewAnimDecoder(anim)
+	if err != nil {
+		t.Fatalf("NewAnimDecoder: %v", err)
+	}
+	if _, _, err := dec.FrameAt(15 * time.Millisecond); err != ErrNilImage {
+		t.Errorf("err = %v, want ErrNilImage", err)
+	}
+}
+
+func TestFrameIntervalHelpers(t *testing.T) {
+	iv := FrameInterval{Index: 2, Start: 300 * time.Millisecond, End: 350 * time.Millisecond}
+	if got := iv.Duration(); got != 50*time.Millisecond {
+		t.Errorf("Duration = %v, want 50ms", got)
+	}
+	if !iv.Contains(300 * time.Millisecond) {
+		t.Error("Contains(start) = false, want true")
+	}
+	if iv.Contains(350 * time.Millisecond) {
+		t.Error("Contains(end) = true, want false (half-open)")
+	}
+	if iv.Contains(299 * time.Millisecond) {
+		t.Error("Contains(start-1) = true, want false")
+	}
+}
+
+// TestFrameAtThroughDecode exercises FrameAt on an Animation parsed from a
+// real animated WebP container (mux -> Decode -> DecodeFrames), rather than a
+// hand-built Animation. It checks that seek time boundaries come from the
+// decoded ANMF durations and that FrameAt agrees with sequential NextFrame.
+func TestFrameAtThroughDecode(t *testing.T) {
+	red := color.NRGBA{R: 255, A: 255}
+	blue := color.NRGBA{B: 255, A: 255}
+	green := color.NRGBA{G: 255, A: 255}
+
+	oldDec := FrameDecoderFunc
+	defer func() { FrameDecoderFunc = oldDec }()
+
+	// Stub codec: frames are decoded in container order, so hand back the
+	// matching image for each decode call.
+	decoded := []*image.NRGBA{
+		solidNRGBA(4, 1, red),
+		solidNRGBA(2, 1, blue),
+		solidNRGBA(2, 1, green),
+	}
+	next := 0
+	FrameDecoderFunc = func(_, _ []byte) (*image.NRGBA, error) {
+		if next >= len(decoded) {
+			return nil, errors.New("too many decode calls")
+		}
+		img := decoded[next]
+		next++
+		return img, nil
+	}
+
+	// Encode the animation as a real container. ANMF offsets are stored in
+	// half-pixel units, so a 4x1 canvas is used to place the partial frames
+	// at representable (even) x offsets. The bitstream headers must be well
+	// formed because the demuxer validates frame size against the canvas.
+	var buf bytes.Buffer
+	enc := NewEncoder(&buf, 4, 1, nil)
+	add := func(bs []byte, dur time.Duration, offX int, blend BlendMethod) {
+		if err := enc.AddRawFrame(bs, dur, offX, 0, blend, DisposeNone); err != nil {
+			t.Fatalf("AddRawFrame: %v", err)
+		}
+	}
+	add(makeVP8Keyframe(4, 1), 100*time.Millisecond, 0, BlendNone)
+	add(makeVP8Keyframe(2, 1), 200*time.Millisecond, 0, BlendNone)
+	add(makeVP8Keyframe(2, 1), 50*time.Millisecond, 2, BlendNone)
+	if err := enc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	anim, err := Decode(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if got := anim.TotalDuration(); got != 350*time.Millisecond {
+		t.Fatalf("TotalDuration = %v, want 350ms", got)
+	}
+	if len(anim.Frames) != 3 {
+		t.Fatalf("frames = %d, want 3", len(anim.Frames))
+	}
+	if err := anim.DecodeFrames(); err != nil {
+		t.Fatalf("DecodeFrames: %v", err)
+	}
+
+	dec, err := NewAnimDecoder(anim)
+	if err != nil {
+		t.Fatalf("NewAnimDecoder: %v", err)
+	}
+
+	// Reference: sequential canvases at each frame start.
+	var want []*image.NRGBA
+	for dec.HasNext() {
+		img, _, err := dec.NextFrame()
+		if err != nil {
+			t.Fatalf("NextFrame: %v", err)
+		}
+		want = append(want, img)
+	}
+
+	starts := []time.Duration{0, 100 * time.Millisecond, 300 * time.Millisecond}
+	for i := len(starts) - 1; i >= 0; i-- {
+		img, iv, err := dec.FrameAt(starts[i])
+		if err != nil {
+			t.Fatalf("FrameAt(%v): %v", starts[i], err)
+		}
+		if iv.Index != i || iv.Start != starts[i] {
+			t.Errorf("FrameAt(%v): interval = %+v", starts[i], iv)
+		}
+		if !bytes.Equal(img.Pix, want[i].Pix) {
+			t.Errorf("FrameAt(frame %d) differs from sequential", i)
+		}
+	}
+
+	// End of timeline.
+	if _, _, err := dec.FrameAt(350 * time.Millisecond); err != ErrTimeOutOfRange {
+		t.Errorf("FrameAt(total) err = %v, want ErrTimeOutOfRange", err)
+	}
+	if img, _, err := dec.FrameAt(299 * time.Millisecond); err != nil {
+		t.Errorf("FrameAt(299ms): %v", err)
+	} else if img.NRGBAAt(0, 0) != blue || img.NRGBAAt(2, 0) != red {
+		t.Errorf("pixels at 299ms = %v,%v, want blue,red", img.NRGBAAt(0, 0), img.NRGBAAt(2, 0))
+	}
+	if img, _, err := dec.FrameAt(300 * time.Millisecond); err != nil {
+		t.Errorf("FrameAt(300ms): %v", err)
+	} else if img.NRGBAAt(0, 0) != blue || img.NRGBAAt(2, 0) != green {
+		t.Errorf("pixels at 300ms = %v,%v, want blue,green", img.NRGBAAt(0, 0), img.NRGBAAt(2, 0))
+	}
+}
