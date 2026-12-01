@@ -64,10 +64,12 @@ func (p *Parser) parse(data []byte) error {
 
 	// Limit parsing to the declared RIFF size.
 	riffEnd64 := uint64(hdr.FileSize) + uint64(ChunkHeaderSize)
-	riffEnd := int(riffEnd64)
 	if riffEnd64 > uint64(len(data)) {
-		riffEnd = len(data)
+		// The declared RIFF size promises bytes that are not there: the
+		// chunks present are only a prefix of the file, not the file.
+		return ErrTruncated
 	}
+	riffEnd := int(riffEnd64)
 	buf := data[consumed:riffEnd]
 
 	if len(buf) < ChunkHeaderSize {
@@ -98,8 +100,15 @@ func (p *Parser) parseSingleImage(buf []byte) error {
 		return err
 	}
 	padded64 := uint64(payloadSize) + uint64(payloadSize&1)
-	if uint64(ChunkHeaderSize)+padded64 > uint64(len(buf)) {
+	chunkTotal64 := uint64(ChunkHeaderSize) + padded64
+	if chunkTotal64 > uint64(len(buf)) {
 		return ErrTruncated
+	}
+
+	// A chunk must account for every byte up to the declared RIFF end:
+	// whatever follows has to be a complete, padded chunk as well.
+	if err := validateTrailingChunks(buf[int(chunkTotal64):]); err != nil {
+		return err
 	}
 
 	payload := buf[ChunkHeaderSize : ChunkHeaderSize+int(payloadSize)]
@@ -187,6 +196,30 @@ func (p *Parser) parseVP8X(buf []byte) error {
 
 	// Parse remaining chunks.
 	return p.parseVP8XChunks(buf[pos:])
+}
+
+// validateTrailingChunks verifies that every chunk in buf is complete, including
+// the padding byte after an odd-sized payload. buf is bounded by the declared
+// RIFF size, so any leftover bytes are data the file promised but never
+// delivered.
+func validateTrailingChunks(buf []byte) error {
+	for len(buf) >= ChunkHeaderSize {
+		fourcc, payloadSize, err := ReadChunkHeader(buf)
+		if err != nil {
+			return err
+		}
+		padded64 := uint64(payloadSize) + uint64(payloadSize&1)
+		chunkTotal64 := uint64(ChunkHeaderSize) + padded64
+		if chunkTotal64 > uint64(len(buf)) {
+			return fmt.Errorf("%w: chunk %s declares %d bytes, %d available",
+				ErrTruncated, FourCCString(fourcc), chunkTotal64, len(buf))
+		}
+		buf = buf[int(chunkTotal64):]
+	}
+	if len(buf) != 0 {
+		return fmt.Errorf("%w: %d trailing bytes after last chunk", ErrTruncated, len(buf))
+	}
+	return nil
 }
 
 // parseVP8XChunks iterates over the chunks following VP8X.
@@ -292,6 +325,11 @@ func (p *Parser) parseVP8XChunks(buf []byte) error {
 		buf = buf[chunkTotal:]
 	}
 
+	// Any leftover bytes are a chunk header or payload that the file
+	// promised but never finished.
+	if len(buf) != 0 {
+		return fmt.Errorf("%w: %d trailing bytes after last chunk", ErrTruncated, len(buf))
+	}
 	return nil
 }
 
@@ -341,6 +379,11 @@ func (p *Parser) parseExtSingleImage(buf []byte) error {
 			frame.Payload = payload
 			p.features.Width = w
 			p.features.Height = h
+			// Chunks after the image must still be complete inside the
+			// declared RIFF size.
+			if err := validateTrailingChunks(buf[chunkTotal:]); err != nil {
+				return err
+			}
 			p.frames = append(p.frames, frame)
 			return nil
 
@@ -356,16 +399,28 @@ func (p *Parser) parseExtSingleImage(buf []byte) error {
 			frame.AlphaData = alphPayload
 			p.features.Width = w
 			p.features.Height = h
+			// Chunks after the image must still be complete inside the
+			// declared RIFF size.
+			if err := validateTrailingChunks(buf[chunkTotal:]); err != nil {
+				return err
+			}
 			p.frames = append(p.frames, frame)
 			return nil
 
 		default:
 			// Not an image chunk, stop.
-			break
+			// The whole remaining buffer must still be complete chunks.
+			if err := validateTrailingChunks(buf[chunkTotal:]); err != nil {
+				return err
+			}
+			return ErrInvalidChunk
 		}
-		break
 	}
 
+	// Leftover bytes that cannot form a chunk header are incomplete data.
+	if len(buf) != 0 {
+		return ErrTruncated
+	}
 	return ErrInvalidChunk
 }
 
@@ -425,6 +480,9 @@ func parseFrameSubChunks(frame FrameInfo, buf []byte) (FrameInfo, error) {
 
 		switch fourcc {
 		case FourCCALPH:
+			if alphPayload != nil {
+				return FrameInfo{}, ErrInvalidChunk
+			}
 			alphPayload = payload
 			frame.HasAlpha = true
 			buf = buf[chunkTotal:]
@@ -446,6 +504,10 @@ func parseFrameSubChunks(frame FrameInfo, buf []byte) (FrameInfo, error) {
 				frame.HasAlpha = true
 			}
 			frame.Payload = payload
+			// Whatever follows the image bitstream must still be complete.
+			if err := validateTrailingChunks(buf[chunkTotal:]); err != nil {
+				return FrameInfo{}, err
+			}
 			return frame, nil
 
 		case FourCCVP8:
@@ -459,20 +521,27 @@ func parseFrameSubChunks(frame FrameInfo, buf []byte) (FrameInfo, error) {
 			frame.IsLossless = false
 			frame.Payload = payload
 			frame.AlphaData = alphPayload
+			if err := validateTrailingChunks(buf[chunkTotal:]); err != nil {
+				return FrameInfo{}, err
+			}
 			return frame, nil
 
 		default:
-			break
+			// Unknown sub-chunk: skip it and keep looking for the bitstream.
+			buf = buf[chunkTotal:]
+			continue
 		}
-		break
 	}
 
-	// A frame with only alpha and no image is invalid, but a frame
-	// with no sub-chunks might be a partially streamed file.
+	// A frame with no image bitstream is incomplete; so is a frame whose
+	// payload has leftover bytes that do not form a whole sub-chunk.
+	if len(buf) != 0 {
+		return FrameInfo{}, ErrTruncated
+	}
 	if alphPayload != nil {
 		return FrameInfo{}, ErrInvalidChunk
 	}
-	return frame, nil
+	return FrameInfo{}, ErrInvalidChunk
 }
 
 // BitstreamSize returns the image dimensions declared by a VP8 or VP8L

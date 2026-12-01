@@ -210,6 +210,57 @@ func (it *FrameIterator) Next() (*FrameInfo, error) {
 	return &fi, nil
 }
 
+// readChunkAt reads the chunk starting at b[pos] and returns it plus the
+// number of bytes it spans, including the padding byte RIFF requires after an
+// odd-sized payload.
+//
+// Unlike ReadChunk, it is strict: an incomplete header, a payload that runs
+// past the end of b, or an odd-sized payload whose padding byte is missing all
+// return an error wrapping ErrTruncated. A caller that abandons the walk part
+// way through would treat the readable prefix as a complete file.
+func readChunkAt(b []byte, pos int) (Chunk, int, error) {
+	remaining := len(b) - pos
+	if remaining < container.ChunkHeaderSize {
+		return Chunk{}, 0, fmt.Errorf("%w: incomplete chunk header at offset %d (%d bytes left)",
+			ErrTruncated, pos, remaining)
+	}
+	id, size, err := ReadChunkHeader(b[pos:])
+	if err != nil {
+		return Chunk{}, 0, err
+	}
+	// Use uint64 to avoid int overflow on 32-bit platforms.
+	payloadEnd := uint64(pos) + uint64(container.ChunkHeaderSize) + uint64(size)
+	if payloadEnd > uint64(len(b)) {
+		return Chunk{}, 0, fmt.Errorf("%w: chunk %s at offset %d declares %d payload bytes, only %d available",
+			ErrTruncated, fourCCString(id), pos, size, uint64(remaining)-uint64(container.ChunkHeaderSize))
+	}
+	// Chunks are padded to even byte boundaries; a declared final chunk must
+	// include its padding byte if its payload is odd.
+	spanEnd := payloadEnd + uint64(size&1)
+	if spanEnd > uint64(len(b)) {
+		return Chunk{}, 0, fmt.Errorf("%w: chunk %s at offset %d is missing its padding byte",
+			ErrTruncated, fourCCString(id), pos)
+	}
+	return Chunk{
+		ID:   id,
+		Size: size,
+		Data: b[pos+container.ChunkHeaderSize : int(payloadEnd)],
+	}, int(spanEnd) - pos, nil
+}
+
+// validateTrailingChunks walks the chunks following pos in b and verifies that
+// each one is complete. b is already bounded by the declared RIFF size.
+func validateTrailingChunks(b []byte, pos int) error {
+	for pos < len(b) {
+		_, n, err := readChunkAt(b, pos)
+		if err != nil {
+			return err
+		}
+		pos += n
+	}
+	return nil
+}
+
 // parse validates the RIFF header and iterates through all chunks.
 func (d *Demuxer) parse() error {
 	if len(d.data) < container.RIFFHeaderSize {
@@ -234,8 +285,11 @@ func (d *Demuxer) parse() error {
 	// Use uint64 arithmetic to prevent int overflow on 32-bit platforms.
 	totalSize64 := uint64(fileSize) + 8
 	if totalSize64 > uint64(len(d.data)) {
-		// Allow truncated data — work with what we have.
-		totalSize64 = uint64(len(d.data))
+		// The declared RIFF size promises data that was never delivered:
+		// rejecting it is required, since the frames read before the cut are
+		// only a prefix of the file.
+		return fmt.Errorf("%w: RIFF declares %d bytes, file has %d",
+			ErrTruncated, totalSize64, len(d.data))
 	}
 	if totalSize64 > uint64(math.MaxInt) {
 		return ErrTruncated
@@ -263,8 +317,11 @@ func (d *Demuxer) parse() error {
 
 // parseSimpleVP8 handles a non-extended lossy WebP file.
 func (d *Demuxer) parseSimpleVP8(payload []byte) error {
-	c, _, err := ReadChunk(payload)
+	c, consumed, err := readChunkAt(payload, 0)
 	if err != nil {
+		return err
+	}
+	if err := validateTrailingChunks(payload, consumed); err != nil {
 		return err
 	}
 	w, h, err := parseVP8Dimensions(c.Data)
@@ -288,8 +345,11 @@ func (d *Demuxer) parseSimpleVP8(payload []byte) error {
 
 // parseSimpleVP8L handles a non-extended lossless WebP file.
 func (d *Demuxer) parseSimpleVP8L(payload []byte) error {
-	c, _, err := ReadChunk(payload)
+	c, consumed, err := readChunkAt(payload, 0)
 	if err != nil {
+		return err
+	}
+	if err := validateTrailingChunks(payload, consumed); err != nil {
 		return err
 	}
 	w, h, hasAlpha, err := parseVP8LDimensions(c.Data)
@@ -316,7 +376,7 @@ func (d *Demuxer) parseSimpleVP8L(payload []byte) error {
 // parseExtended handles VP8X-extended WebP files.
 func (d *Demuxer) parseExtended(payload []byte) error {
 	// Read VP8X chunk.
-	vp8x, consumed, err := ReadChunk(payload)
+	vp8x, consumed, err := readChunkAt(payload, 0)
 	if err != nil {
 		return err
 	}
@@ -347,12 +407,13 @@ func (d *Demuxer) parseExtended(payload []byte) error {
 	}
 	d.chunks = append(d.chunks, vp8x)
 
-	// Iterate remaining chunks.
+	// Iterate remaining chunks. Every byte inside the declared RIFF size
+	// must belong to a complete chunk.
 	pos := consumed
-	for pos+container.ChunkHeaderSize <= len(payload) {
-		c, n, err := ReadChunk(payload[pos:])
+	for pos < len(payload) {
+		c, n, err := readChunkAt(payload, pos)
 		if err != nil {
-			break
+			return err
 		}
 		d.chunks = append(d.chunks, c)
 		switch c.ID {
@@ -438,40 +499,37 @@ func (d *Demuxer) parseANMF(data []byte) error {
 	}
 
 	// The rest of the ANMF payload contains the frame's image sub-chunks.
+	// They must tile the declared ANMF payload exactly: a frame is part of
+	// the container data that was promised, so incomplete or overlong
+	// sub-chunks mean the frame never finished.
 	framePayload := data[container.ANMFChunkSize:]
 	var imageData []byte
 	var imageID ChunkID
 	var alphaData []byte
 
 	pos := 0
-	for pos+container.ChunkHeaderSize <= len(framePayload) {
-		subID, subSize, err := ReadChunkHeader(framePayload[pos:])
+	for pos < len(framePayload) {
+		sub, n, err := readChunkAt(framePayload, pos)
 		if err != nil {
-			break
+			return fmt.Errorf("%w: frame sub-chunks: %w", ErrInvalidANMF, err)
 		}
-		// Use uint64 to prevent int overflow on 32-bit platforms.
-		subEnd64 := uint64(container.ChunkHeaderSize) + uint64(subSize)
-		if subEnd64 > uint64(len(framePayload[pos:])) {
-			break
-		}
-		subEnd := int(subEnd64)
-		subData := framePayload[pos+container.ChunkHeaderSize : pos+subEnd]
-
-		switch subID {
+		switch sub.ID {
 		case FourCCVP8, FourCCVP8L:
-			imageData = subData
-			imageID = subID
+			if imageData != nil {
+				return fmt.Errorf("%w: frame has multiple image bitstreams", ErrInvalidANMF)
+			}
+			imageData = sub.Data
+			imageID = sub.ID
 		case FourCCALPH:
-			alphaData = subData
+			if alphaData != nil {
+				return fmt.Errorf("%w: frame has multiple ALPH chunks", ErrInvalidANMF)
+			}
+			alphaData = sub.Data
 		}
-		advance := subEnd
-		if subSize%2 != 0 && pos+advance < len(framePayload) {
-			advance++
-		}
-		if advance <= 0 {
-			break
-		}
-		pos += advance
+		pos += n
+	}
+	if imageData == nil {
+		return fmt.Errorf("%w: frame has no image bitstream", ErrInvalidANMF)
 	}
 
 	// Determine per-frame alpha from the bitstream, matching the C demuxer:
@@ -525,10 +583,10 @@ func (d *Demuxer) parseSingleExtendedFrame(payload []byte) error {
 	var alphaData []byte
 
 	pos := 0
-	for pos+container.ChunkHeaderSize <= len(payload) {
-		c, n, err := ReadChunk(payload[pos:])
+	for pos < len(payload) {
+		c, n, err := readChunkAt(payload, pos)
 		if err != nil {
-			break
+			return err
 		}
 		switch c.ID {
 		case FourCCALPH:
